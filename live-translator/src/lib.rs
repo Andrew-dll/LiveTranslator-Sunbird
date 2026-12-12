@@ -544,7 +544,7 @@ struct LiveTranslator;
    settings: Options,
    grants: [gateway, http],
    description: "Translates incoming messages in the channels you choose into your language, keeping mentions, links, emoji and code intact",
-   version: "1.0.1",
+   version: "1.0.2",
    author: "Andrew-dll",
    enabled: false,
 )]
@@ -640,7 +640,17 @@ impl Plugin for LiveTranslator {
          let Some(id) = next else {
             break;
          };
-         PENDING.with_borrow_mut(|pending| pending.remove(&id));
+         let due = NOTES.with_borrow(|notes| {
+            match notes.get(&id) {
+               Some(Note::Ready { .. } | Note::Skip) => false,
+               Some(Note::Failed { retry_at, .. }) => now() >= *retry_at,
+               None => true,
+            }
+         });
+         if !due {
+            PENDING.with_borrow_mut(|pending| pending.remove(&id));
+            continue;
+         }
          let generation = GENERATION.get();
          let revision = revision_of(id);
          let note = translate_note(id).await;
@@ -648,9 +658,7 @@ impl Plugin for LiveTranslator {
             continue;
          }
          if revision != revision_of(id) {
-            if PENDING.with_borrow_mut(|pending| pending.insert(id)) {
-               QUEUE.with_borrow_mut(|queue| queue.push_back(id));
-            }
+            QUEUE.with_borrow_mut(|queue| queue.push_back(id));
             continue;
          }
          let note = match note {
@@ -673,6 +681,10 @@ impl Plugin for LiveTranslator {
             note => note,
          };
          cache_note(id, note);
+         EDITS.with_borrow_mut(|edits| {
+            edits.remove(&id);
+         });
+         PENDING.with_borrow_mut(|pending| pending.remove(&id));
          DECORATOR.with_borrow(|decorator| {
             if let Some(decorator) = decorator {
                decorator.invalidate(Some(id));

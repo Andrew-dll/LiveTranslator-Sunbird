@@ -544,7 +544,7 @@ struct LiveTranslator;
    settings: Options,
    grants: [gateway, http],
    description: "Translates incoming messages in the channels you choose into your language, keeping mentions, links, emoji and code intact",
-   version: "1.0.2",
+   version: "1.0.3",
    author: "Andrew-dll",
    enabled: false,
 )]
@@ -704,11 +704,17 @@ impl Plugin for LiveTranslator {
       match payload.event().as_str() {
          event if event == GatewayEvent::MessageUpdate.name() => {
             if payload.content().is_some() {
-               EDIT_SEQ.set(EDIT_SEQ.get() + 1);
-               let revision = EDIT_SEQ.get();
-               EDITS.with_borrow_mut(|edits| {
-                  edits.insert(id, revision);
-               });
+               if PENDING.with_borrow(|pending| pending.contains(&id)) {
+                  EDIT_SEQ.set(EDIT_SEQ.get() + 1);
+                  let revision = EDIT_SEQ.get();
+                  EDITS.with_borrow_mut(|edits| {
+                     edits.insert(id, revision);
+                  });
+               } else {
+                  EDITS.with_borrow_mut(|edits| {
+                     edits.remove(&id);
+                  });
+               }
                NOTES.with_borrow_mut(|notes| notes.remove(&id));
                DECORATOR.with_borrow(|decorator| {
                   if let Some(decorator) = decorator {

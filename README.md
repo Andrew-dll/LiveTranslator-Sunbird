@@ -8,6 +8,18 @@ The plugin needs a Sunbird build with the `stores.find-message` API. That API is
 
 > **Update Sunbird to the prerelease beta channel before installing.** On desktop, open Settings, Sunbird, Updater, turn on **Prerelease Channel**, update and restart. On Android, set **Update channel** to Prerelease, then update. iOS stays on stable, so wait for the next stable release there.
 
+This port comes from the Vencord plugin at [Andrew-dll/LiveTranslator](https://github.com/Andrew-dll/LiveTranslator).
+
+## Screenshots
+
+The translate button in the message box:
+
+![Translate button next to the GIF and emoji buttons](docs/translate-button.png)
+
+A translated message, with the translation under the original text:
+
+![A French message with its Italian translation underneath](docs/translated-message.png)
+
 ## Build
 
 Requirements: Rust nightly 2026-11-20 with `rust-src` and the `wasm32-unknown-unknown` target, plus binaryen's `wasm-opt` on `PATH`.

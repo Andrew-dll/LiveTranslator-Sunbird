@@ -1,19 +1,48 @@
 use std::{
-   cell::{Cell, RefCell},
-   collections::{HashMap, HashSet, VecDeque},
+   cell::{
+      Cell,
+      RefCell,
+   },
+   collections::{
+      HashMap,
+      HashSet,
+      VecDeque,
+   },
 };
 
 use exports::sunbird::plugin::ui_handler::Event;
 use sunbird::plugin::{
-   gateway::{Filter, Payload, Subscription, subscribe},
-   host::{current_user, defer, now},
-   http::{Method as HttpMethod, Request as HttpRequest, fetch},
+   gateway::{
+      Filter,
+      Payload,
+      Subscription,
+      subscribe,
+   },
+   host::{
+      current_user,
+      defer,
+      now,
+   },
+   http::{
+      Method as HttpMethod,
+      Request as HttpRequest,
+      fetch,
+   },
    json::Value,
-   log::{Level, write},
-   regex::{Pattern, PatternFlags},
+   log::{
+      Level,
+      write,
+   },
+   regex::{
+      Pattern,
+      PatternFlags,
+   },
    storage,
    stores::find_message,
-   types::{Icon, Place},
+   types::{
+      Icon,
+      Place,
+   },
    ui::{
       Button,
       ButtonStyle,
@@ -28,15 +57,24 @@ use sunbird::plugin::{
       toast,
    },
 };
-use sunbird_sdk::{Decoration, Event as GatewayEvent, FromJson, Slot, Tag};
+use sunbird_sdk::{
+   Decoration,
+   Event as GatewayEvent,
+   FromJson,
+   Slot,
+   Tag,
+};
 
 const GOOGLE_KEY: &str = "AIzaSyDLEeFI5OtFBwYBIoK_jj5m32rZK5CkCXA";
 const TRANSLATE_URL: &str = "https://translate-pa.googleapis.com/v1/translate";
 const LANGUAGES_URL: &str = "https://translate-pa.googleapis.com/v1/supportedLanguages";
 const CHANNELS_KEY: &str = "channels";
 const TEXT_CACHE_MAX: usize = 500;
-const PROTECTED_TOKEN_RE: &str = r#"```[\s\S]*?```|`[^`\n]+`|https?:\/\/\S+|<a?:\w+:\d+>|<[@#][!&]?\d+>|<\/[\w -]+:\d+>|<t:-?\d+(?::[tTdDfFR])?>|@(?:everyone|here)"#;
-const PLACEHOLDER_RE: &str = r"⟦\s*(\d+)\s*⟧";
+const NOTES_MAX: usize = 500;
+const MAX_ATTEMPTS: u8 = 3;
+const RETRY_DELAYS_MS: [u64; 2] = [5_000, 60_000];
+const PROTECTED_TOKEN_RE: &str = r#"```[\s\S]*?```|``[\s\S]*?``|`[^`\n]+`|https?:\/\/\S+|<a?:\w+:\d+>|<[@#][!&]?\d+>|<\/[\w -]+:\d+>|<t:-?\d+(?::[tTdDfFR])?>|@(?:everyone|here)"#;
+const MARKERS: [char; 10] = ['⟦', '【', '〔', '〖', '«', '‹', '§', '¤', '¦', '¬'];
 const TRANSLATE_ICON: &str = r#"<svg viewBox="0 96 960 960"><path fill="currentColor" d="m475 976 181-480h82l186 480h-87l-41-126H604l-47 126h-82Zm151-196h142l-70-194h-2l-70 194Zm-466 76-55-55 204-204q-38-44-67.5-88.5T190 416h87q17 33 37.5 62.5T361 539q45-47 75-97.5T487 336H40v-80h280v-80h80v80h280v80H567q-22 69-58.5 135.5T419 598l98 99-30 81-127-122-200 200Z"/></svg>"#;
 
 #[derive(Clone, Copy, PartialEq, Eq, Tag)]
@@ -54,14 +92,14 @@ struct Options {
       description = "Language incoming messages are translated into, like en or it",
       default = "en"
    )]
-   my_language: String,
+   my_language:       String,
    #[setting(
       key = "translateBots",
       title = "Translate bots",
       description = "Also translate messages authored by bots",
       default = false
    )]
-   translate_bots: bool,
+   translate_bots:    bool,
    #[setting(
       key = "translateHistory",
       title = "Translate history",
@@ -73,7 +111,7 @@ struct Options {
 
 #[derive(FromJson)]
 struct GoogleResponse {
-   translation: String,
+   translation:     String,
    #[json(rename = "sourceLanguage")]
    source_language: String,
 }
@@ -87,24 +125,27 @@ struct SupportedLanguages {
 #[derive(FromJson)]
 struct SourceLanguage {
    language: String,
-   name: String,
+   name:     String,
 }
 
 #[derive(Clone)]
 struct Translation {
-   text: String,
+   text:   String,
    source: String,
 }
 
 enum Note {
    Ready { text: String, source: String },
+   Failed { attempts: u8, retry_at: u64 },
    Skip,
-   Failed,
 }
 
-// Kept for the plugin's lifetime so the mounted UI and gateway subscriptions stay registered.
+// Kept for the plugin's lifetime so the mounted UI and gateway subscriptions
+// stay registered.
 thread_local! {
    static NOTES: RefCell<HashMap<u64, Note>> = RefCell::new(HashMap::new());
+   static EDITS: RefCell<HashMap<u64, u64>> = RefCell::new(HashMap::new());
+   static EDIT_SEQ: Cell<u64> = const { Cell::new(0) };
    static PENDING: RefCell<HashSet<u64>> = RefCell::new(HashSet::new());
    static DECORATOR: RefCell<Option<Decorator>> = const { RefCell::new(None) };
    static BUTTON: RefCell<Option<(Node, Mounted)>> = const { RefCell::new(None) };
@@ -144,9 +185,27 @@ fn same_language(a: &str, b: &str) -> bool {
    left_base == right_base && left_base != "zh"
 }
 
-fn protect(text: &str) -> Option<(String, Vec<String>)> {
+struct Masked {
+   text:   String,
+   tokens: Vec<String>,
+   marker: char,
+}
+
+fn marker_for(text: &str) -> char {
+   MARKERS
+      .into_iter()
+      .find(|marker| !text.contains(*marker))
+      .unwrap_or_else(|| {
+         ('\u{E000}'..='\u{F8FF}')
+            .find(|marker| !text.contains(*marker))
+            .unwrap_or('\u{E000}')
+      })
+}
+
+fn protect(text: &str) -> Option<Masked> {
    let pattern = Pattern::parse(PROTECTED_TOKEN_RE, PatternFlags::GLOBAL).ok()?;
    let found = pattern.find(text);
+   let marker = marker_for(text);
    let mut tokens = Vec::new();
    let mut masked = String::with_capacity(text.len());
    let mut last = 0;
@@ -155,7 +214,7 @@ fn protect(text: &str) -> Option<(String, Vec<String>)> {
       let start = item.whole.start as usize;
       let end = item.whole.end as usize;
       masked.push_str(&text[last..start]);
-      masked.push_str(&format!("⟦{}⟧", tokens.len()));
+      masked.push_str(&format!("{marker}{}{marker}", tokens.len()));
       tokens.push(text[start..end].to_owned());
       last = end;
    }
@@ -164,39 +223,47 @@ fn protect(text: &str) -> Option<(String, Vec<String>)> {
    if !masked.chars().any(char::is_alphabetic) {
       return None;
    }
-   Some((masked, tokens))
+   Some(Masked {
+      text: masked,
+      tokens,
+      marker,
+   })
 }
 
-fn restore(text: &str, tokens: &[String]) -> String {
-   let Ok(pattern) = Pattern::parse(PLACEHOLDER_RE, PatternFlags::GLOBAL) else {
-      return text.to_owned();
-   };
-   let found = pattern.find(text);
+fn restore(text: &str, tokens: &[String], marker: char) -> String {
    let mut used = HashSet::new();
    let mut out = String::with_capacity(text.len());
-   let mut last = 0;
+   let mut rest = text;
 
-   for item in found {
-      let start = item.whole.start as usize;
-      let end = item.whole.end as usize;
-      out.push_str(&text[last..start]);
-      let index = item
-         .groups
-         .first()
-         .and_then(|span| *span)
-         .and_then(|span| text[span.start as usize..span.end as usize].parse::<usize>().ok());
-      if let Some(index) = index {
-         used.insert(index);
-         match tokens.get(index) {
-            Some(token) => out.push_str(token),
-            None => out.push_str(&text[start..end]),
-         }
-      } else {
-         out.push_str(&text[start..end]);
+   while let Some(start) = rest.find(marker) {
+      out.push_str(&rest[..start]);
+      let after = &rest[start + marker.len_utf8()..];
+      let Some(end) = after.find(marker) else {
+         out.push_str(&rest[start..]);
+         return out;
+      };
+      let digits = after[..end].trim();
+      match digits.parse::<usize>() {
+         Ok(index) => {
+            used.insert(index);
+            match tokens.get(index) {
+               Some(token) => out.push_str(token),
+               None => {
+                  out.push(marker);
+                  out.push_str(&after[..end]);
+                  out.push(marker);
+               },
+            }
+         },
+         Err(_) => {
+            out.push(marker);
+            out.push_str(&after[..end]);
+            out.push(marker);
+         },
       }
-      last = end;
+      rest = &after[end + marker.len_utf8()..];
    }
-   out.push_str(&text[last..]);
+   out.push_str(rest);
 
    let lost = tokens
       .iter()
@@ -268,30 +335,44 @@ async fn language_names() -> HashMap<String, String> {
       return names;
    }
 
-   let names = match fetch(HttpRequest {
+   let response = match fetch(HttpRequest {
       method:  HttpMethod::Get,
-      url:     format!(
-         "{LANGUAGES_URL}?client=gtx&display_language=en&key={GOOGLE_KEY}"
-      ),
+      url:     format!("{LANGUAGES_URL}?client=gtx&display_language=en&key={GOOGLE_KEY}"),
       headers: Vec::new(),
       body:    None,
    })
    .await
    {
-      Ok(response) if response.status == 200 => {
-         let body = String::from_utf8_lossy(&response.body);
-         SupportedLanguages::parse(&body)
-            .map(|parsed| {
-               parsed
-                  .source_languages
-                  .into_iter()
-                  .map(|entry| (entry.language, entry.name))
-                  .collect()
-            })
-            .unwrap_or_default()
+      Ok(response) => response,
+      Err(err) => {
+         write(Level::Warn, &format!("loading language names: {err}"));
+         return HashMap::new();
       },
-      _ => HashMap::new(),
    };
+   if response.status != 200 {
+      write(
+         Level::Warn,
+         &format!(
+            "loading language names: Google answered {}",
+            response.status
+         ),
+      );
+      return HashMap::new();
+   }
+
+   let body = String::from_utf8_lossy(&response.body);
+   let Some(parsed) = SupportedLanguages::parse(&body) else {
+      write(
+         Level::Warn,
+         "loading language names: Google answered something that is not JSON",
+      );
+      return HashMap::new();
+   };
+   let names = parsed
+      .source_languages
+      .into_iter()
+      .map(|entry| (entry.language, entry.name))
+      .collect::<HashMap<_, _>>();
    LANGUAGE_NAMES.set(Some(names.clone()));
    names
 }
@@ -320,18 +401,19 @@ fn enabled_channels() -> HashMap<u64, u64> {
       .unwrap_or_default()
 }
 
-fn save_channels(channels: &HashMap<u64, u64>) {
+fn save_channels(channels: &HashMap<u64, u64>) -> Result<(), String> {
    let entries = channels
       .iter()
       .map(|(channel, since)| format!("\"{channel}\":{since}"))
       .collect::<Vec<_>>()
       .join(",");
-   let _ = storage::set(CHANNELS_KEY, &format!("{{{entries}}}"));
+   storage::set(CHANNELS_KEY, &format!("{{{entries}}}")).map_err(|err| format!("{err:?}"))
 }
 
 fn reset() {
    GENERATION.set(GENERATION.get() + 1);
    NOTES.with_borrow_mut(HashMap::clear);
+   EDITS.with_borrow_mut(HashMap::clear);
    PENDING.with_borrow_mut(HashSet::clear);
    QUEUE.with_borrow_mut(VecDeque::clear);
    TEXT_CACHE.with_borrow_mut(HashMap::clear);
@@ -345,14 +427,36 @@ fn reset() {
 fn toggle_channel(channel: u64) {
    let mut channels = enabled_channels();
    let enabled = channels.remove(&channel).is_some();
-   if enabled {
-      toast("Translation disabled for this channel");
-   } else {
+   if !enabled {
       channels.insert(channel, now());
-      toast("Translation enabled for this channel");
    }
-   save_channels(&channels);
+   if let Err(err) = save_channels(&channels) {
+      write(Level::Warn, &format!("saving channels: {err}"));
+      toast("Could not save the channel setting");
+      return;
+   }
+   toast(if enabled {
+      "Translation disabled for this channel"
+   } else {
+      "Translation enabled for this channel"
+   });
    reset();
+}
+
+fn revision_of(id: u64) -> u64 {
+   EDITS.with_borrow(|edits| edits.get(&id).copied().unwrap_or(0))
+}
+
+fn cache_note(id: u64, note: Note) {
+   NOTES.with_borrow_mut(|notes| {
+      if notes.len() >= NOTES_MAX
+         && !notes.contains_key(&id)
+         && let Some(oldest) = notes.keys().next().copied()
+      {
+         notes.remove(&oldest);
+      }
+      notes.insert(id, note);
+   });
 }
 
 fn rendered(text: &str, source: &str) -> Rendered {
@@ -364,18 +468,16 @@ fn rendered(text: &str, source: &str) -> Rendered {
    if !source.is_empty() {
       pieces.push(Piece {
          text:  format!("  ·  {source}"),
-         color: Some(0x94_9b_a4),
+         color: Some(0x94_9B_A4),
          icons: Vec::new(),
       });
    }
-   Rendered {
-      pieces,
-      tint: None,
-   }
+   Rendered { pieces, tint: None }
 }
 
 async fn translate_note(id: u64) -> Note {
-   // The decoration only carries an id, so the message is read back from the cache.
+   // The decoration only carries an id, so the message is read back from the
+   // cache.
    let Some(message) = find_message(id).await else {
       return Note::Skip;
    };
@@ -410,18 +512,21 @@ async fn translate_note(id: u64) -> Note {
    if target.is_empty() {
       return Note::Skip;
    }
-   let Some((masked, tokens)) = protect(&content) else {
+   let Some(masked) = protect(&content) else {
       return Note::Skip;
    };
 
-   let translation = match google(&masked, target).await {
+   let translation = match google(&masked.text, target).await {
       Ok(translation) => translation,
       Err(err) => {
          write(Level::Warn, &format!("translating {id}: {err}"));
-         return Note::Failed;
+         return Note::Failed {
+            attempts: 0,
+            retry_at: 0,
+         };
       },
    };
-   let text = restore(&translation.text, &tokens);
+   let text = restore(&translation.text, &masked.tokens, masked.marker);
    if text.trim().is_empty() || same_language(&translation.source, target) || text == content {
       return Note::Skip;
    }
@@ -439,7 +544,7 @@ struct LiveTranslator;
    settings: Options,
    grants: [gateway, http],
    description: "Translates incoming messages in the channels you choose into your language, keeping mentions, links, emoji and code intact",
-   version: "1.0.0",
+   version: "1.0.1",
    author: "Andrew-dll",
    enabled: false,
 )]
@@ -451,11 +556,7 @@ impl Plugin for LiveTranslator {
          0,
       ) {
          Ok(decorator) => decorator,
-         Err(_) => decorate(
-            Hook::Translate.into(),
-            Decoration::MessageContent.name(),
-            0,
-         )?,
+         Err(_) => decorate(Hook::Translate.into(), Decoration::MessageContent.name(), 0)?,
       };
       DECORATOR.set(Some(decorator));
 
@@ -470,8 +571,8 @@ impl Plugin for LiveTranslator {
          }),
       )
       .map_err(|err| err.name().to_owned())?;
-      let mounted = mount(Slot::ComposerActions.name(), &node)
-         .map_err(|err| err.name().to_owned())?;
+      let mounted =
+         mount(Slot::ComposerActions.name(), &node).map_err(|err| err.name().to_owned())?;
       BUTTON.set(Some((node, mounted)));
 
       let update = subscribe(
@@ -501,16 +602,25 @@ impl Plugin for LiveTranslator {
          return None;
       }
 
-      // The host asks for every drawn message, so history translates lazily as it scrolls into view.
-      NOTES.with_borrow(|notes| match notes.get(&id) {
-         Some(Note::Ready { text, source }) => Some(rendered(text, source)),
-         Some(Note::Skip | Note::Failed) => None,
-         None => {
-            if PENDING.with_borrow_mut(|pending| pending.insert(id)) {
-               defer(Hook::Translate.into(), id);
-            }
-            None
-         },
+      // The host asks for every drawn message, so history translates lazily as
+      // it scrolls into view.
+      NOTES.with_borrow(|notes| {
+         match notes.get(&id) {
+            Some(Note::Ready { text, source }) => Some(rendered(text, source)),
+            Some(Note::Skip) => None,
+            Some(Note::Failed { retry_at, .. }) => {
+               if now() >= *retry_at && PENDING.with_borrow_mut(|pending| pending.insert(id)) {
+                  defer(Hook::Translate.into(), id);
+               }
+               None
+            },
+            None => {
+               if PENDING.with_borrow_mut(|pending| pending.insert(id)) {
+                  defer(Hook::Translate.into(), id);
+               }
+               None
+            },
+         }
       })
    }
 
@@ -519,7 +629,8 @@ impl Plugin for LiveTranslator {
          return;
       }
       QUEUE.with_borrow_mut(|queue| queue.push_back(id));
-      // One worker keeps translations sequential and avoids a burst of requests.
+      // One worker keeps translations sequential and avoids a burst of
+      // requests.
       if WORKER.replace(true) {
          return;
       }
@@ -531,11 +642,37 @@ impl Plugin for LiveTranslator {
          };
          PENDING.with_borrow_mut(|pending| pending.remove(&id));
          let generation = GENERATION.get();
+         let revision = revision_of(id);
          let note = translate_note(id).await;
          if generation != GENERATION.get() {
             continue;
          }
-         NOTES.with_borrow_mut(|notes| notes.insert(id, note));
+         if revision != revision_of(id) {
+            if PENDING.with_borrow_mut(|pending| pending.insert(id)) {
+               QUEUE.with_borrow_mut(|queue| queue.push_back(id));
+            }
+            continue;
+         }
+         let note = match note {
+            Note::Failed { .. } => {
+               let attempts = NOTES.with_borrow(|notes| {
+                  match notes.get(&id) {
+                     Some(Note::Failed { attempts, .. }) => attempts.saturating_add(1),
+                     _ => 1,
+                  }
+               });
+               Note::Failed {
+                  attempts,
+                  retry_at: if attempts >= MAX_ATTEMPTS {
+                     u64::MAX
+                  } else {
+                     now() + RETRY_DELAYS_MS[usize::from(attempts - 1)]
+                  },
+               }
+            },
+            note => note,
+         };
+         cache_note(id, note);
          DECORATOR.with_borrow(|decorator| {
             if let Some(decorator) = decorator {
                decorator.invalidate(Some(id));
@@ -555,6 +692,11 @@ impl Plugin for LiveTranslator {
       match payload.event().as_str() {
          event if event == GatewayEvent::MessageUpdate.name() => {
             if payload.content().is_some() {
+               EDIT_SEQ.set(EDIT_SEQ.get() + 1);
+               let revision = EDIT_SEQ.get();
+               EDITS.with_borrow_mut(|edits| {
+                  edits.insert(id, revision);
+               });
                NOTES.with_borrow_mut(|notes| notes.remove(&id));
                DECORATOR.with_borrow(|decorator| {
                   if let Some(decorator) = decorator {
@@ -565,6 +707,9 @@ impl Plugin for LiveTranslator {
          },
          event if event == GatewayEvent::MessageDelete.name() => {
             NOTES.with_borrow_mut(|notes| notes.remove(&id));
+            EDITS.with_borrow_mut(|edits| {
+               edits.remove(&id);
+            });
          },
          _ => {},
       }

@@ -4,7 +4,9 @@ Translates incoming messages in the channels you choose into your language for S
 
 This is the incoming-only port of the Vencord plugin. Sunbird draws the translation under the original message; it cannot replace message content in place. Outgoing translation is not included because Sunbird's send hook is synchronous.
 
-The plugin needs a Sunbird build with the `stores.find-message` API. That is in current main and prerelease builds, not in the 0.8.1 stable release.
+The plugin needs a Sunbird build with the `stores.find-message` API. That API is not in the 0.8.1 stable release.
+
+> **Update Sunbird to the prerelease beta channel before installing.** On desktop, open Settings, Sunbird, Updater, turn on **Prerelease Channel**, update and restart. On Android, set **Update channel** to Prerelease, then update. iOS stays on stable, so wait for the next stable release there.
 
 ## Build
 
